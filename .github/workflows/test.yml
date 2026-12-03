@@ -29,14 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 'd17d2adfc150c7e186803eff21ba51479aaf9790'
+          ref: '5fef1c84ea3a4d15c94a01ddd72ce68a7b3c6f49'
           persist-credentials: false
       - name: Verify the tested revision and prepare public requirements
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = d17d2adfc150c7e186803eff21ba51479aaf9790
-          test "$(git rev-parse 'HEAD^{tree}')" = a1cae48ae012e4333d14488dffd3e610e490326c
+          test "$(git rev-parse HEAD)" = 5fef1c84ea3a4d15c94a01ddd72ce68a7b3c6f49
+          test "$(git rev-parse 'HEAD^{tree}')" = 260a9741bd90c9c09632072b54c2e2088c7ecca4
           scratch="$(mktemp -d "$RUNNER_TEMP/pal-contained.XXXXXXXX")"
           mkdir -m 0755 "$scratch/requirements" "$scratch/wheels"
           git archive --format=tar HEAD > "$scratch/source.tar"
