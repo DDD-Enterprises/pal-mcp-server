@@ -1,57 +1,96 @@
-name: Tests
-
+name: PAL PR 5 contained validation
 on:
-  pull_request:
-    branches: [main]
-
+  push:
+    branches: [pal-pr5-validation-only]
+permissions:
+  contents: read
 jobs:
-  test:
-    runs-on: ubuntu-latest
+  validate:
+    name: PAL ${{ matrix.mode }} on Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - mode: unit
+            python: '3.10'
+            image: 'docker.io/library/python@sha256:db6ee5170ebce0f4d165af242e8e77addc08bd9ffc37e8b1815752cf027aa4f8'
+          - mode: unit
+            python: '3.11'
+            image: 'docker.io/library/python@sha256:0f6686ddd2ccdb042d2b5b15f1cc6f015b2fdf5dc159fcccd9d4ad9d70904898'
+          - mode: unit
+            python: '3.12'
+            image: 'docker.io/library/python@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d'
+          - mode: lint
+            python: '3.11'
+            image: 'docker.io/library/python@sha256:0f6686ddd2ccdb042d2b5b15f1cc6f015b2fdf5dc159fcccd9d4ad9d70904898'
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Install dependencies
+          ref: '9d63bc00a7f1d1b770116eaa442305eec2ffa74d'
+          persist-credentials: false
+      - name: Verify the tested revision and prepare public requirements
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
-
-      - name: Run unit tests
-        run: |
-          # Run only unit tests (exclude simulation tests and integration tests)
-          # Integration tests require local-llama which isn't available in CI
-          python -m pytest tests/ -v --ignore=simulator_tests/ -m "not integration"
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 9d63bc00a7f1d1b770116eaa442305eec2ffa74d
+          test "$(git rev-parse 'HEAD^{tree}')" = 5eaa810cb13032ca589ce5e1d836d3beafc9f8bb
+          scratch="$(mktemp -d "$RUNNER_TEMP/pal-contained.XXXXXXXX")"
+          mkdir -m 0755 "$scratch/requirements" "$scratch/wheels"
+          git archive --format=tar HEAD > "$scratch/source.tar"
+          git show HEAD:requirements.txt > "$scratch/requirements/requirements.txt"
+          git show HEAD:requirements-dev.txt > "$scratch/requirements/requirements-dev.txt"
+          chmod 0644 "$scratch/source.tar" "$scratch/requirements/"*.txt
+          if grep -En '(^[[:space:]]*[-.~/]|https?://|git\+|@)' "$scratch/requirements/"*.txt; then
+            echo 'Unexpected requirement source'
+            exit 1
+          fi
+          printf 'PAL_SCRATCH=%s\n' "$scratch" >> "$GITHUB_ENV"
+      - name: Acquire public wheels without executing package or project code
+        shell: bash
         env:
-          # Ensure no API key is accidentally used in CI
-          GEMINI_API_KEY: ""
-          OPENAI_API_KEY: ""
-
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v4
-        with:
-          python-version: "3.11"
-
-      - name: Install dependencies
+          IMAGE: ${{ matrix.image }}
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-
-      - name: Run black formatter check
-        run: black --check . --exclude="test_simulation_files/"
-
-      - name: Run ruff linter
-        run: ruff check . --exclude test_simulation_files
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$IMAGE"
+          docker run --rm --platform linux/amd64 --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp --env PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+            --mount "type=bind,src=$PAL_SCRATCH/requirements,dst=/requirements,readonly" \
+            --mount "type=bind,src=$PAL_SCRATCH/wheels,dst=/wheels" \
+            "$IMAGE" python -m pip --isolated download --only-binary=:all: \
+            --index-url https://pypi.org/simple --dest /wheels \
+            -r /requirements/requirements.txt -r /requirements/requirements-dev.txt
+      - name: Test the pinned source in a container with no network or host sockets
+        shell: bash
+        env:
+          IMAGE: ${{ matrix.image }}
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 --network none --read-only \
+            --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 \
+            --env HOME=/tmp --env PIP_DISABLE_PIP_VERSION_CHECK=1 \
+            --env GEMINI_API_KEY= --env OPENAI_API_KEY= \
+            --tmpfs /tmp:rw,nosuid,nodev,exec,size=768m \
+            --mount "type=bind,src=$PAL_SCRATCH/source.tar,dst=/input/source.tar,readonly" \
+            --mount "type=bind,src=$PAL_SCRATCH/wheels,dst=/wheels,readonly" \
+            "$IMAGE" /bin/sh -eu -c '
+              mkdir -p /tmp/source
+              tar -xf /input/source.tar -C /tmp/source
+              cd /tmp/source
+              python -m venv /tmp/venv
+              export PATH="/tmp/venv/bin:$PATH"
+              python -m pip --isolated install --no-index --only-binary=:all: \
+                --find-links /wheels -r requirements.txt -r requirements-dev.txt
+              python -m pip list --format=freeze
+              case "$1" in
+                unit) python -m pytest tests/ -v --ignore=simulator_tests/ -m "not integration" ;;
+                lint) black --check . --exclude="test_simulation_files/"
+                      ruff check . --exclude test_simulation_files ;;
+                *) exit 2 ;;
+              esac
+            ' sh "$MODE"
